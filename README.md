@@ -4,7 +4,7 @@
 
 A Kalman filter in C++ that tracks a moving vehicle using only noisy sensors.
 
-## What's the problem?
+## The problem:
 
 A server sends us data about a vehicle moving in 3D:
 
@@ -13,7 +13,7 @@ A server sends us data about a vehicle moving in 3D:
 - direction angles every 0.01 s (noisy)
 - GPS every 3 s (noisy)
 
-After every step we send back where we think the vehicle is. If we're more than 5 m off, it's game over. A run lasts up to 90 minutes, so that's 540 000 steps.
+After every step we send back where we think the vehicle is. If the estimate is more than 5 m off, it is not acceptable and the server stops. A run lasts up to 90 minutes, so that's 540 000 steps.
 
 If you only use the acceleration, small errors pile up and you drift away. If you only use the GPS, you're about 1 m off every time and you only get a reading every 3 s. A Kalman filter mixes the two.
 
@@ -68,3 +68,10 @@ In the panel you can see:
 - the Gauss curves before and after each update
 
 Press `F` to follow the vehicle and `S` to save a screenshot.
+
+## References
+
+- [kalmanfilter.net](https://www.kalmanfilter.net/): step by step Kalman filter tutorial with examples
+- Cyrill Stachniss, [Kalman Filter and Extended Kalman Filter](https://www.ipb.uni-bonn.de/html/teaching/photo12-2021/2021-pho2-14-ekf.pptx.pdf) (lecture slides) and [5 Minutes with Cyrill](https://www.ipb.uni-bonn.de/5min/) (short videos)
+- Roger Labbe, [Kalman and Bayesian Filters in Python](https://github.com/rlabbe/Kalman-and-Bayesian-Filters-in-Python)
+- Greg Welch and Gary Bishop, [An Introduction to the Kalman Filter](https://www.cs.unc.edu/~welch/media/pdf/kalman_intro.pdf)
