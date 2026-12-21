@@ -1,0 +1,392 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>ft_kalman live</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Mono:wght@400;700&display=swap">
+<style>
+  html, body { margin: 0; height: 100%; background: #fff; color: #222; font-family: 'Space Mono', Menlo, monospace; overflow: hidden; }
+  #wrap { display: grid; grid-template-columns: 3fr 2fr; height: 100%; }
+  #left { display: grid; grid-template-rows: minmax(0, 62fr) minmax(0, 38fr); min-height: 0; }
+  #right { display: grid; grid-template-rows: repeat(3, minmax(0, 1fr)); border-left: 1px solid #ddd; min-height: 0; }
+  .panel { position: relative; overflow: hidden; border-bottom: 1px solid #ddd; }
+  canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+  #hud { position: absolute; top: 12px; left: 12px; background: rgba(255,255,255,0.92); border: 1px solid #ddd; padding: 10px 14px;
+         border-radius: 8px; font-size: 13px; line-height: 1.7; white-space: pre; }
+  #help { position: absolute; bottom: 6px; left: 12px; font-size: 11px; color: #888; }
+  .axisbtn { position: absolute; top: 6px; right: 8px; }
+  .axisbtn button { background: #fff; color: #222; border: 1px solid #bbb; border-radius: 4px; font-family: 'Space Mono', Menlo, monospace; cursor: pointer; }
+  .axisbtn button.on { background: #222; color: #fff; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="left">
+    <div class="panel">
+      <canvas id="c3d"></canvas>
+      <div id="hud">waiting for data...</div>
+      <div id="help">drag: rotate   wheel: zoom   F: follow vehicle (±2σ)   S: save PNG   red: Kalman   blue: GPS</div>
+    </div>
+    <div class="panel"><canvas id="cpos"></canvas>
+      <div class="axisbtn" data-for="pos"><button data-a="0" class="on">X</button> <button data-a="1">Y</button> <button data-a="2">Z</button></div>
+    </div>
+  </div>
+  <div id="right">
+    <div class="panel"><canvas id="csig"></canvas></div>
+    <div class="panel"><canvas id="cinn"></canvas></div>
+    <div class="panel"><canvas id="cgau"></canvas>
+      <div class="axisbtn" data-for="gau"><button data-a="0" class="on">X</button> <button data-a="1">Y</button> <button data-a="2">Z</button></div>
+    </div>
+  </div>
+</div>
+<script>
+const AX = ['X', 'Y', 'Z'], COL = ['#ff0000', '#00b000', '#0000ff'];
+const RED = '#ff0000', GREEN = '#00b000', BLUE = '#0000ff', R = 1.0;
+const pts = [], gpsList = [];
+let n = 0, done = false, online = false, saved = false;
+let lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+let rotY = -0.9, rotX = 0.5, zoom = 1, follow = false, drag = null, gauAxis = 0, posAxis = 2;
+
+function parseGps(p) {
+  const g = { t: p[0], z: p.slice(7, 10), prior: p.slice(10, 13), post: p.slice(13, 16),
+              pv: p.slice(16, 19), qv: p.slice(19, 22), r: p.length > 22 ? p[22] : R };
+  g.y = [0, 1, 2].map(i => g.z[i] - g.prior[i]);
+  g.S = [0, 1, 2].map(i => g.pv[i] + g.r);
+  return g;
+}
+
+async function pull() {
+  try {
+    const r = await fetch('/state?from=' + n);
+    const s = await r.json();
+    online = true; done = s.done;
+    for (const p of s.points) {
+      pts.push(p);
+      for (let i = 0; i < 3; i++) { lo[i] = Math.min(lo[i], p[i + 1]); hi[i] = Math.max(hi[i], p[i + 1]); }
+      if (p.length > 7) gpsList.push(parseGps(p));
+    }
+    n += s.points.length;
+    if (s.points.length) { setTimeout(pull, 0); return; }
+    if (done && !saved && pts.length) { saved = true; follow = false; setTimeout(saveReport, 500); }
+  } catch (e) { online = false; }
+  setTimeout(pull, 200);
+}
+
+const c3d = document.getElementById('c3d');
+c3d.onmousedown = e => drag = [e.clientX, e.clientY];
+window.onmouseup = () => drag = null;
+window.onmousemove = e => {
+  if (!drag) return;
+  rotY += (e.clientX - drag[0]) * 0.01;
+  rotX = Math.max(-1.5, Math.min(1.5, rotX + (e.clientY - drag[1]) * 0.01));
+  drag = [e.clientX, e.clientY];
+};
+c3d.onwheel = e => { zoom *= e.deltaY < 0 ? 1.15 : 1 / 1.15; e.preventDefault(); };
+window.onkeydown = e => {
+  if (e.key === 'f' || e.key === 'F') follow = !follow;
+  if (e.key === 's' || e.key === 'S') saveReport();
+};
+document.querySelectorAll('.axisbtn').forEach(group => {
+  const buttons = group.querySelectorAll('button');
+  buttons.forEach(b => {
+    if (group.dataset.for === 'pos') b.classList.toggle('on', +b.dataset.a === posAxis);
+    b.onclick = () => {
+      if (group.dataset.for === 'pos') posAxis = +b.dataset.a; else gauAxis = +b.dataset.a;
+      buttons.forEach(x => x.classList.toggle('on', x === b));
+    };
+  });
+});
+
+function fit(cv) {
+  const r = devicePixelRatio || 1, W = cv.clientWidth, H = cv.clientHeight;
+  if (cv.width !== Math.round(W * r) || cv.height !== Math.round(H * r)) { cv.width = Math.round(W * r); cv.height = Math.round(H * r); }
+  const ctx = cv.getContext('2d');
+  ctx.setTransform(r, 0, 0, r, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+  return [ctx, W, H];
+}
+
+function ticks(a, b, n) {
+  const raw = (b - a) / n || 1, mag = Math.pow(10, Math.floor(Math.log10(raw))), f = raw / mag;
+  const step = (f < 1.5 ? 1 : f < 3 ? 2 : f < 7 ? 5 : 10) * mag, out = [];
+  for (let v = Math.ceil(a / step) * step; v <= b + step * 1e-6; v += step) out.push(Math.abs(v) < step * 1e-6 ? 0 : v);
+  return { out, digits: Math.max(0, Math.min(6, -Math.floor(Math.log10(step)))) };
+}
+
+function chart(cv, title, x0, x1, y0, y1, xlabel, body) {
+  const [ctx, W, H] = fit(cv);
+  const L = 64, Rm = 16, T = 44, B = 36;
+  const X = v => L + (v - x0) / (x1 - x0 || 1) * (W - L - Rm);
+  const Y = v => H - B - (v - y0) / (y1 - y0 || 1) * (H - T - B);
+  const tx = ticks(x0, x1, Math.max(3, Math.floor((W - L - Rm) / 90))), ty = ticks(y0, y1, Math.max(3, Math.floor((H - T - B) / 40)));
+  ctx.lineWidth = 1; ctx.strokeStyle = '#e6e6e6'; ctx.beginPath();
+  tx.out.forEach(v => { ctx.moveTo(X(v), T); ctx.lineTo(X(v), H - B); });
+  ty.out.forEach(v => { ctx.moveTo(L, Y(v)); ctx.lineTo(W - Rm, Y(v)); });
+  ctx.stroke();
+  if (y0 < 0 && y1 > 0) { ctx.strokeStyle = '#bbb'; ctx.beginPath(); ctx.moveTo(L, Y(0)); ctx.lineTo(W - Rm, Y(0)); ctx.stroke(); }
+  ctx.strokeStyle = '#000'; ctx.strokeRect(L, T, W - L - Rm, H - T - B);
+  ctx.fillStyle = '#222'; ctx.font = "11px 'Space Mono', Menlo, monospace"; ctx.beginPath();
+  ctx.textAlign = 'center';
+  tx.out.forEach(v => { ctx.moveTo(X(v), H - B); ctx.lineTo(X(v), H - B + 4); ctx.fillText(v.toFixed(tx.digits), X(v), H - B + 15); });
+  ctx.textAlign = 'right';
+  ty.out.forEach(v => { ctx.moveTo(L - 4, Y(v)); ctx.lineTo(L, Y(v)); ctx.fillText(v.toFixed(ty.digits), L - 7, Y(v) + 4); });
+  ctx.stroke();
+  ctx.textAlign = 'center'; ctx.fillStyle = '#555'; ctx.fillText(xlabel, L + (W - L - Rm) / 2, H - 6);
+  ctx.textAlign = 'left'; ctx.fillStyle = '#222'; ctx.font = "13px 'Space Mono', Menlo, monospace"; ctx.fillText(title, L, 17);
+  ctx.save(); ctx.beginPath(); ctx.rect(L, T, W - L - Rm, H - T - B); ctx.clip();
+  body(ctx, X, Y);
+  ctx.restore();
+}
+
+function legend(ctx, items) {
+  let x = 64;
+  ctx.font = "11px 'Space Mono', Menlo, monospace";
+  for (const [name, col] of items) {
+    ctx.fillStyle = col; ctx.fillRect(x, 29, 12, 3);
+    ctx.fillStyle = '#444'; ctx.fillText(name, x + 16, 34);
+    x += ctx.measureText(name).width + 34;
+  }
+}
+
+function draw3D() {
+  const [ctx, W, H] = fit(c3d);
+  if (!pts.length) return;
+  if (follow) return drawFollow(ctx, W, H);
+  const a = [], b = [], ext = [1, 1, 0.75];
+  for (let i = 0; i < 3; i++) { const pad = Math.max(1, (hi[i] - lo[i]) * 0.05); a.push(lo[i] - pad); b.push(hi[i] + pad); }
+  const nrm = (v, i) => ((v - a[i]) / (b[i] - a[i]) * 2 - 1) * ext[i];
+  const rot = (x, y, z) => {
+    const x1 = x * Math.cos(rotY) - y * Math.sin(rotY), y1 = x * Math.sin(rotY) + y * Math.cos(rotY);
+    return [x1, y1 * Math.sin(rotX) + z * Math.cos(rotX), y1 * Math.cos(rotX) - z * Math.sin(rotX)];
+  };
+  const s = Math.min(W * 0.62, H) * 0.32 * zoom, cx = W * 0.6, cy = H * 0.5 - 6;
+  const P = (x, y, z) => { const q = rot(nrm(x, 0), nrm(y, 1), nrm(z, 2)); return [cx + q[0] * s, cy - q[1] * s]; };
+  const depth = (x, y, z) => rot(nrm(x, 0), nrm(y, 1), nrm(z, 2))[2];
+  const mid = [0, 1, 2].map(i => (a[i] + b[i]) / 2);
+  const back = [0, 1, 2].map(i => {
+    const p1 = mid.slice(), p2 = mid.slice(); p1[i] = a[i]; p2[i] = b[i];
+    return depth(...p1) > depth(...p2) ? a[i] : b[i];
+  });
+  const front = back.map((v, i) => v === a[i] ? b[i] : a[i]);
+  const tk = [0, 1, 2].map(i => ticks(a[i], b[i], 6));
+  const pt = (i, val, j, u, k, v) => { const p = [0, 0, 0]; p[i] = val; p[j] = u; p[k] = v; return P(...p); };
+
+  for (let i = 0; i < 3; i++) {
+    const [j, k] = [0, 1, 2].filter(t => t !== i);
+    ctx.fillStyle = '#ececec'; ctx.strokeStyle = '#b5b5b5'; ctx.lineWidth = 1; ctx.beginPath();
+    [[a[j], a[k]], [b[j], a[k]], [b[j], b[k]], [a[j], b[k]]].forEach(([u, v], n) => { const q = pt(i, back[i], j, u, k, v); n ? ctx.lineTo(...q) : ctx.moveTo(...q); });
+    ctx.closePath(); ctx.fill(); ctx.stroke();
+    ctx.strokeStyle = '#d2d2d2'; ctx.beginPath();
+    tk[j].out.forEach(u => { ctx.moveTo(...pt(i, back[i], j, u, k, a[k])); ctx.lineTo(...pt(i, back[i], j, u, k, b[k])); });
+    tk[k].out.forEach(v => { ctx.moveTo(...pt(i, back[i], j, a[j], k, v)); ctx.lineTo(...pt(i, back[i], j, b[j], k, v)); });
+    ctx.stroke();
+  }
+
+  const C = P(...mid);
+  const label = (q, text, dist) => {
+    const dx = q[0] - C[0], dy = q[1] - C[1], d = Math.hypot(dx, dy) || 1;
+    ctx.fillText(text, q[0] + dx / d * dist, q[1] + dy / d * dist + 4);
+  };
+  const edge = [
+    [0, v => [v, front[1], back[2]]],
+    [1, v => [front[0], v, back[2]]],
+    [2, v => [front[0], back[1], v]]
+  ];
+  ctx.font = "11px 'Space Mono', Menlo, monospace"; ctx.textAlign = 'center';
+  edge.forEach(([i, at]) => {
+    ctx.strokeStyle = '#555'; ctx.beginPath(); ctx.moveTo(...P(...at(a[i]))); ctx.lineTo(...P(...at(b[i]))); ctx.stroke();
+    ctx.fillStyle = '#333';
+    tk[i].out.forEach(v => label(P(...at(v)), v.toFixed(tk[i].digits), 22));
+    ctx.fillStyle = COL[i]; ctx.font = "bold 13px 'Space Mono', Menlo, monospace";
+    label(P(...at(mid[i])), AX[i] + ' (m)', 66);
+    ctx.font = "11px 'Space Mono', Menlo, monospace";
+  });
+  ctx.textAlign = 'left';
+
+  ctx.fillStyle = BLUE;
+  gpsList.forEach(g => { const q = P(...g.z); ctx.fillRect(q[0] - 1.5, q[1] - 1.5, 3, 3); });
+  ctx.strokeStyle = RED; ctx.lineWidth = 2.5; ctx.beginPath();
+  pts.forEach((p, i) => { const q = P(p[1], p[2], p[3]); i ? ctx.lineTo(...q) : ctx.moveTo(...q); });
+  ctx.stroke();
+  const last = pts[pts.length - 1], q = P(last[1], last[2], last[3]);
+  ctx.fillStyle = '#000'; ctx.beginPath(); ctx.arc(q[0], q[1], 5, 0, 7); ctx.fill();
+  ctx.fillStyle = '#222'; ctx.font = "14px 'Space Mono', Menlo, monospace"; ctx.textAlign = 'center';
+  ctx.fillText('3D trajectory', cx, 24); ctx.textAlign = 'left';
+}
+
+function drawFollow(ctx, W, H) {
+  const last = pts[pts.length - 1], VIEW = 25, c = [last[1], last[2], last[3]];
+  const s = Math.min(W, H) * 0.45 / VIEW * zoom;
+  const proj = (x, y, z) => {
+    x -= c[0]; y -= c[1]; z -= c[2];
+    const x1 = x * Math.cos(rotY) - y * Math.sin(rotY), y1 = x * Math.sin(rotY) + y * Math.cos(rotY);
+    return [W / 2 + x1 * s, H / 2 - (y1 * Math.sin(rotX) + z * Math.cos(rotX)) * s];
+  };
+  ctx.strokeStyle = '#e6e6e6'; ctx.lineWidth = 1; ctx.beginPath();
+  for (let g = -VIEW * 2; g <= VIEW * 2; g += 5) {
+    const gx = Math.round(c[0] / 5) * 5 + g, gy = Math.round(c[1] / 5) * 5 + g;
+    ctx.moveTo(...proj(gx, c[1] - VIEW * 2, c[2])); ctx.lineTo(...proj(gx, c[1] + VIEW * 2, c[2]));
+    ctx.moveTo(...proj(c[0] - VIEW * 2, gy, c[2])); ctx.lineTo(...proj(c[0] + VIEW * 2, gy, c[2]));
+  }
+  ctx.stroke();
+  ctx.fillStyle = BLUE;
+  gpsList.forEach(g => { const q = proj(...g.z); ctx.fillRect(q[0] - 2.5, q[1] - 2.5, 5, 5); });
+  ctx.strokeStyle = RED; ctx.lineWidth = 2.5; ctx.beginPath();
+  pts.forEach((p, i) => { const q = proj(p[1], p[2], p[3]); i ? ctx.lineTo(...q) : ctx.moveTo(...q); });
+  ctx.stroke();
+  const sx = 2 * last[4], sy = 2 * last[5], sz = 2 * last[6];
+  ctx.strokeStyle = RED; ctx.fillStyle = 'rgba(255,0,0,0.12)'; ctx.lineWidth = 1.5; ctx.beginPath();
+  for (let i = 0; i <= 48; i++) {
+    const t = i / 48 * 2 * Math.PI, e = proj(last[1] + sx * Math.cos(t), last[2] + sy * Math.sin(t), last[3]);
+    i ? ctx.lineTo(...e) : ctx.moveTo(...e);
+  }
+  ctx.fill(); ctx.stroke();
+  const zt = proj(last[1], last[2], last[3] + sz), zb = proj(last[1], last[2], last[3] - sz);
+  ctx.beginPath(); ctx.moveTo(...zb); ctx.lineTo(...zt); ctx.stroke();
+  ctx.fillStyle = RED; ctx.font = "12px 'Space Mono', Menlo, monospace"; ctx.fillText(`±2σ = ${sx.toFixed(2)} m`, zt[0] + 8, zt[1]);
+  const q = proj(last[1], last[2], last[3]);
+  ctx.fillStyle = '#000'; ctx.beginPath(); ctx.arc(q[0], q[1], 5, 0, 7); ctx.fill();
+  ctx.fillStyle = '#222'; ctx.font = "14px 'Space Mono', Menlo, monospace"; ctx.textAlign = 'center';
+  ctx.fillText('following the vehicle (grid: 5 m)', W / 2, 24); ctx.textAlign = 'left';
+}
+
+function drawPos() {
+  const cv = document.getElementById('cpos');
+  if (!pts.length) return fit(cv);
+  const a = posAxis, now = pts[pts.length - 1][0];
+  let y0 = Infinity, y1 = -Infinity;
+  pts.forEach(p => { y0 = Math.min(y0, p[1 + a]); y1 = Math.max(y1, p[1 + a]); });
+  gpsList.forEach(g => { y0 = Math.min(y0, g.z[a]); y1 = Math.max(y1, g.z[a]); });
+  const pad = Math.max(1, (y1 - y0) * 0.08);
+  const step = Math.max(1, Math.floor(pts.length / 4000));
+  chart(cv, `${AX[a]} position over time (m)`, 0, Math.max(now, 1), y0 - pad, y1 + pad, 'time (s)', (ctx, X, Y) => {
+    ctx.fillStyle = BLUE;
+    gpsList.forEach(g => ctx.fillRect(X(g.t) - 1.5, Y(g.z[a]) - 1.5, 3, 3));
+    ctx.strokeStyle = RED; ctx.lineWidth = 1.5; ctx.beginPath();
+    for (let i = 0; i < pts.length; i += step) { const p = pts[i]; i ? ctx.lineTo(X(p[0]), Y(p[1 + a])) : ctx.moveTo(X(p[0]), Y(p[1 + a])); }
+    const p = pts[pts.length - 1]; ctx.lineTo(X(p[0]), Y(p[1 + a]));
+    ctx.stroke();
+  });
+  legend(cv.getContext('2d'), [['GPS', BLUE], ['Kalman', RED]]);
+}
+
+function drawSigma() {
+  const cv = document.getElementById('csig');
+  if (!pts.length) return fit(cv);
+  const now = pts[pts.length - 1][0], t0 = Math.max(0, now - 60);
+  const win = [];
+  for (let i = pts.length - 1; i >= 0 && pts[i][0] >= t0; i--) win.push(pts[i]);
+  win.reverse();
+  const ymax = Math.max(0.05, ...win.map(p => Math.max(p[4], p[5], p[6]))) * 1.1;
+  chart(cv, 'Kalman σ per axis (m), last 60 s', t0, Math.max(now, t0 + 1), 0, ymax, 'time (s)', (ctx, X, Y) => {
+    for (let a = 2; a >= 0; a--) {
+      ctx.strokeStyle = COL[a]; ctx.lineWidth = 1.5 + a * 1.5; ctx.beginPath();
+      win.forEach((p, i) => i ? ctx.lineTo(X(p[0]), Y(p[4 + a])) : ctx.moveTo(X(p[0]), Y(p[4 + a])));
+      ctx.stroke();
+    }
+  });
+  legend(cv.getContext('2d'), [['σx', COL[0]], ['σy', COL[1]], ['σz', COL[2]], ['(same value: lines overlap)', '#fff']]);
+}
+
+function drawInnovation() {
+  const cv = document.getElementById('cinn');
+  const list = gpsList.slice(-30);
+  if (!list.length) return fit(cv);
+  let inside = 0, total = 0;
+  gpsList.forEach(g => { for (let a = 0; a < 3; a++) { total++; if (Math.abs(g.y[a]) <= 2 * Math.sqrt(g.S[a])) inside++; } });
+  const lim = Math.max(1, ...list.map(g => Math.max(...g.y.map(Math.abs), 2 * Math.sqrt(g.S[0])))) * 1.15;
+  const t0 = list[0].t - 2, t1 = list[list.length - 1].t + 2;
+  chart(cv, `GPS surprise y = z - x⁻, inside ±2√S: ${(100 * inside / total).toFixed(0)}%`, t0, t1, -lim, lim, 'time (s)', (ctx, X, Y) => {
+    ctx.strokeStyle = '#000'; ctx.setLineDash([5, 4]); ctx.lineWidth = 1.2;
+    [1, -1].forEach(sgn => {
+      ctx.beginPath();
+      list.forEach((g, i) => { const v = sgn * 2 * Math.sqrt(g.S[0]); i ? ctx.lineTo(X(g.t), Y(v)) : ctx.moveTo(X(g.t), Y(v)); });
+      ctx.stroke();
+    });
+    ctx.setLineDash([]);
+    list.forEach(g => { for (let a = 0; a < 3; a++) {
+      ctx.fillStyle = COL[a]; ctx.beginPath(); ctx.arc(X(g.t) + (a - 1) * 4, Y(g.y[a]), 3.5, 0, 7); ctx.fill();
+    } });
+  });
+  legend(cv.getContext('2d'), [['x', COL[0]], ['y', COL[1]], ['z', COL[2]], ['±2√S', '#000']]);
+}
+
+function drawGauss() {
+  const cv = document.getElementById('cgau');
+  if (!gpsList.length) return fit(cv);
+  const g = gpsList[gpsList.length - 1], a = gauAxis, ref = g.post[a];
+  const curves = [
+    ['before (x⁻, P⁻)', g.prior[a] - ref, g.pv[a], GREEN, [6, 4]],
+    ['GPS (z, R)', g.z[a] - ref, g.r, BLUE, []],
+    ['after (x, P)', 0, g.qv[a], RED, []]
+  ];
+  const span = Math.max(3, ...curves.map(c => Math.abs(c[1]) + 3.5 * Math.sqrt(c[2])));
+  const pdf = (x, m, v) => Math.exp(-(x - m) * (x - m) / (2 * v)) / Math.sqrt(2 * Math.PI * v);
+  const ymax = Math.max(...curves.map(c => pdf(c[1], c[1], c[2]))) * 1.1;
+  chart(cv, `${AX[a]} axis Gauss, last GPS t = ${g.t.toFixed(2)} s`, -span, span, 0, ymax, 'meters (0 = new estimate)', (ctx, X, Y) => {
+    curves.forEach(([, m, v, col, dash]) => {
+      ctx.strokeStyle = col; ctx.lineWidth = 2; ctx.setLineDash(dash); ctx.beginPath();
+      for (let i = 0; i <= 300; i++) { const x = -span + 2 * span * i / 300; i ? ctx.lineTo(X(x), Y(pdf(x, m, v))) : ctx.moveTo(X(x), Y(pdf(x, m, v))); }
+      ctx.stroke();
+    });
+    ctx.setLineDash([]);
+  });
+  legend(cv.getContext('2d'), curves.map(c => [c[0], c[3]]));
+}
+
+function drawHud() {
+  const hud = document.getElementById('hud');
+  if (!pts.length) { hud.textContent = online ? 'waiting for data...' : 'disconnected'; return; }
+  const last = pts[pts.length - 1], prev = pts[Math.max(0, pts.length - 2)], dt = last[0] - prev[0];
+  const speed = dt > 0 ? Math.hypot(last[1] - prev[1], last[2] - prev[2], last[3] - prev[3]) / dt : 0;
+  const g = gpsList[gpsList.length - 1];
+  const f = v => v.toFixed(2).padStart(10);
+  hud.textContent =
+    `status      ${online ? (done ? 'finished' : 'running') : 'disconnected'}\n` +
+    `t           ${last[0].toFixed(2)} s  (${(last[0] / 60).toFixed(1)} min)\n` +
+    `position  ${f(last[1])}${f(last[2])}${f(last[3])}\n` +
+    `speed       ${speed.toFixed(2)} m/s  (${(speed * 3.6).toFixed(1)} km/h)\n` +
+    `σ (x,y,z)   ${last[4].toFixed(3)}  ${last[5].toFixed(3)}  ${last[6].toFixed(3)} m\n` +
+    `GPS R       ${g ? g.r.toFixed(3) + ' m²  (σ = ' + Math.sqrt(g.r).toFixed(2) + ' m)' : '-'}\n` +
+    `next GPS    ${(3 - (last[0] % 3)).toFixed(2)} s\n` +
+    `last |y|L1  ${g ? (Math.abs(g.y[0]) + Math.abs(g.y[1]) + Math.abs(g.y[2])).toFixed(2) + ' m' : '-'}\n` +
+    `GPS count   ${gpsList.length}`;
+}
+
+function snapshot() {
+  const r = devicePixelRatio || 1;
+  const out = document.createElement('canvas');
+  out.width = innerWidth * r; out.height = innerHeight * r;
+  const o = out.getContext('2d');
+  o.fillStyle = '#fff'; o.fillRect(0, 0, out.width, out.height);
+  ['c3d', 'cpos', 'csig', 'cinn', 'cgau'].forEach(id => {
+    const cv = document.getElementById(id), b = cv.getBoundingClientRect();
+    o.drawImage(cv, b.left * r, b.top * r, b.width * r, b.height * r);
+  });
+  o.strokeStyle = '#ddd'; o.lineWidth = r;
+  const rb = document.getElementById('right').getBoundingClientRect();
+  o.beginPath(); o.moveTo(rb.left * r, 0); o.lineTo(rb.left * r, out.height); o.stroke();
+  const hud = document.getElementById('hud'), hb = hud.getBoundingClientRect();
+  o.fillStyle = 'rgba(255,255,255,0.92)'; o.fillRect(hb.left * r, hb.top * r, hb.width * r, hb.height * r);
+  o.strokeRect(hb.left * r, hb.top * r, hb.width * r, hb.height * r);
+  o.fillStyle = '#222'; o.font = `${13 * r}px 'Space Mono', Menlo, monospace`;
+  hud.textContent.split('\n').forEach((line, i) => o.fillText(line, (hb.left + 14) * r, (hb.top + 26 + i * 22) * r));
+  return out;
+}
+
+async function saveReport() {
+  try {
+    const blob = await new Promise(res => snapshot().toBlob(res, 'image/png'));
+    await fetch('/save', { method: 'POST', body: blob });
+  } catch (e) {}
+}
+
+function frame() {
+  draw3D(); drawPos(); drawSigma(); drawInnovation(); drawGauss(); drawHud();
+  requestAnimationFrame(frame);
+}
+pull();
+frame();
+</script>
+</body>
+</html>
