@@ -19,36 +19,76 @@ If you only use the acceleration, small errors pile up and you drift away. If yo
 
 ## How the Kalman filter works
 
-It keeps two things: a **guess** (`x` = position and velocity) and **how unsure it is** about that guess (`P`). Then it repeats two steps:
+The filter keeps two things: a **guess** `x = [position, velocity]` and **how unsure it is** about that guess, `P`. Both together describe a Gaussian: `x` is the center, `P` is the width. Then it repeats two steps: predict and update. We run one of these for each axis (X, Y, Z).
 
-**Predict** (every step): move the guess forward using the acceleration. We get a bit more unsure.
+### 1. Predict: where are we now?
+
+This comes straight from school physics. If you move for `dt` seconds with speed `v` and acceleration `a`:
+
 ```
-x = A·x + B·u
-P = A·P·Aᵀ + Q
+position = position + v·dt + ½·a·dt²
+velocity = velocity + a·dt
 ```
 
-**Update** (when a measurement comes): look at how far off we were, and move toward the measurement.
+Written with matrices, this is:
+
 ```
-y = z − H·x        surprise
-S = H·P·Hᵀ + R
-K = P·Hᵀ / S       trust: 0 = keep our guess, 1 = follow the sensor
+x = A·x + B·u        A = [1 dt]    B = [½dt²]    u = acceleration
+                         [0  1]        [ dt ]
+```
+
+`A` moves the state forward and `B` adds the push from the acceleration. That's all.
+
+But the accelerometer is noisy, so every prediction adds a bit of error. We have to grow our uncertainty too:
+
+```
+P = A·P·Aᵀ + Q       Q = B·Bᵀ·σ_acc²
+```
+
+`A·P·Aᵀ` carries the old uncertainty forward. Position error now also grows from velocity error, which is why `P` gets a corner (`P01`) linking the two. `Q` is the accelerometer noise pushed through the same `B`. If the accelerometer is perfect, `Q = 0`.
+
+### 2. Update: a measurement arrived, who do we trust?
+
+Think of it in 1D first. Our guess says the position is around `x` with variance `P`. The GPS says `z` with variance `R`. Two Gaussians: the best mix of them is a weighted average.
+
+```
+K = P / (P + R)            how much we trust the sensor (0 to 1)
+x = x + K·(z − x)          move toward the measurement by K
+P = (1 − K)·P              the result is always narrower than both
+```
+
+- If we are very unsure (`P` big), `K → 1` and we follow the GPS.
+- If the GPS is very noisy (`R` big), `K → 0` and we keep our guess.
+
+The general version is exactly the same idea, only with matrices:
+
+```
+y = z − H·x          surprise: what we measured − what we expected
+S = H·P·Hᵀ + R       how big we expect the surprise to be
+K = P·Hᵀ / S
 x = x + K·y
-P = (I − K·H)·P    we're more sure now
+P = (I − K·H)·P
 ```
 
-`Q` is how noisy the accelerometer is, `R` is how noisy the measurement is, and `K` decides who we trust more.
+`H` picks which part of the state the sensor sees: `[1 0]` for GPS (position), `[0 1]` for velocity. The nice part: even when the GPS only measures position, `K` has a velocity part too, thanks to `P01`. So one GPS reading fixes both position **and** velocity.
 
-## What we did
+`S` is also a free health check. If the filter is honest, about 95% of surprises fall inside `±2√S`. Ours gets 96%.
 
-- One small filter per axis (X, Y, Z), each with the state `[position, velocity]`.
-- GPS update every 3 s.
-- **Direction trick:** the vehicle only moves forward, so its velocity has to point where its nose points. Using that as an extra measurement took our worst error from 4.07 m down to 2.68 m.
-- We measured the server ourselves: the noise is about 10× bigger than the subject says, and the 5 m limit is `|dx| + |dy| + |dz|`.
-- The filter measures the gyro noise by itself. We tried the same thing for the accelerometer and the GPS, but it made things worse, so those stay fixed.
+## Experiments
 
-**Results:** 20/20 runs of 90 minutes passed (worst error 2.68 m), about 0.03 ms per step, 0 leaks. With more noise (`-n 3`), short runs pass but long ones can fail.
+| Try | Result |
+|---|---|
+| GPS + acceleration only | passes, worst error 4.07 m (close to the 5 m limit) |
+| + direction as a velocity measurement (the vehicle can only go where its nose points) | worst error 2.68 m |
+| Learn the gyro noise from the data | works, helps when the gyro is noisy |
+| Learn the accelerometer / GPS noise from the data | fails: real fast motion and model errors look like noise |
+| More noise (`-n 3`) | short runs pass, 90 min runs can fail |
 
-## Run it
+Things we found by measuring the server: the noise is about 10× bigger than the subject says, and the 5 m limit is `|dx| + |dy| + |dz|`, not the normal distance.
+
+Final result: **20/20 runs of 90 minutes passed**, about 0.03 ms per step, 0 leaks.
+
+## Try it yourself
 
 ```
 make
@@ -56,7 +96,7 @@ make
 ./kalman --viz                                  # terminal 2
 ```
 
-You need the `imu-sensor-stream` server from the original project files. `--viz` opens a live panel in your browser. Nothing to install.
+You'll need the `imu-sensor-stream` server from the original project files. Add `--viz` and a live panel opens in your browser while the filter runs, no install needed.
 
 ![visualizer](kalman_result.png)
 
@@ -72,6 +112,5 @@ Press `F` to follow the vehicle and `S` to save a screenshot.
 ## References
 
 - [kalmanfilter.net](https://www.kalmanfilter.net/): step by step Kalman filter tutorial with examples
-- Cyrill Stachniss, [Kalman Filter and Extended Kalman Filter](https://www.ipb.uni-bonn.de/html/teaching/photo12-2021/2021-pho2-14-ekf.pptx.pdf) (lecture slides) and [5 Minutes with Cyrill](https://www.ipb.uni-bonn.de/5min/) (short videos)
+- Cyrill Stachniss, [Kalman Filter and Extended Kalman Filter](https://www.ipb.uni-bonn.de/html/teaching/photo12-2021/2021-pho2-14-ekf.pptx.pdf) (lecture slides) 
 - Roger Labbe, [Kalman and Bayesian Filters in Python](https://github.com/rlabbe/Kalman-and-Bayesian-Filters-in-Python)
-- Greg Welch and Gary Bishop, [An Introduction to the Kalman Filter](https://www.cs.unc.edu/~welch/media/pdf/kalman_intro.pdf)
